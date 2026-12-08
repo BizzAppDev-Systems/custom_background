@@ -2,6 +2,7 @@
 import base64
 import logging
 import os
+import re
 import tempfile
 from contextlib import closing
 from itertools import islice
@@ -37,6 +38,18 @@ def _split_table(tree, max_rows):
             sibling.extend(rows)
             prev.addnext(sibling)
             prev = sibling
+
+
+def _strip_pypdf2_binary_comment(pdf_content):
+    """Remove the binary comment PyPDF2 >= 1.27 injects after the PDF header.
+
+    Odoo's ``is_pdfa`` heuristic misreads that 6-byte ``%`` line as a PDF/A
+    marker and skips ``convert_to_pdfa()`` + Factur-X XMP, breaking e-invoices.
+    No-op when the comment is absent.
+    """
+    return re.sub(
+        rb"^(%PDF-\d\.\d\r?\n)%[\x80-\xFF]{4}\r?\n", rb"\1", pdf_content, count=1
+    )
 
 
 class ReportBackgroundLine(models.Model):
@@ -691,5 +704,8 @@ class IrActionsReport(models.Model):
                 os.unlink(temporary_file)
             except (OSError, IOError):  # noqa
                 _logger.error("Error when trying to remove file %s" % temporary_file)
+
+        # Keep Odoo from skipping PDF/A + Factur-X XMP on e-invoices.
+        pdf_content = _strip_pypdf2_binary_comment(pdf_content)
 
         return pdf_content
