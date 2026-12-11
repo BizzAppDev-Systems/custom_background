@@ -2,6 +2,7 @@
 import base64
 import logging
 import os
+import re
 import tempfile
 from contextlib import closing
 from itertools import islice
@@ -37,6 +38,28 @@ def _split_table(tree, max_rows):
             sibling.extend(rows)
             prev.addnext(sibling)
             prev = sibling
+
+
+def _neutralize_pypdf2_binary_comment(pdf_content):
+    """New method for neutralizing the PyPDF2 binary comment.
+
+    Stamping the letterhead rewrites the report with PyPDF2, which (since 1.27)
+    injects a binary comment right after the %PDF header. Odoo's is_pdfa
+    heuristic flags any 6-byte '%' line as a PDF/A marker, so the e-invoice
+    send hook skips convert_to_pdfa() + Factur-X XMP and the invoice fails
+    validation ("Not a PDF/A-3" / "XML could not be extracted").
+
+    Replace that comment with '%ABC' + a blank line: identical 6-byte length
+    (so xref offsets stay valid) but the line Odoo reads is 5 bytes, leaving
+    is_pdfa False. Only LF is matched -- a CRLF comment is 7 bytes and never
+    trips the check, and the sub is a no-op when no comment is present.#T12504
+    """
+    return re.sub(
+        rb"^(%PDF-\d\.\d\n)%[\x80-\xFF]{4}\n",
+        lambda m: m.group(1) + b"%ABC\n\n",
+        pdf_content,
+        count=1,
+    )
 
 
 class ReportBackgroundLine(models.Model):
@@ -169,32 +192,50 @@ class IrActionsReport(models.Model):
                 )
             )
 
-    def _render_qweb_pdf(self, report_ref, res_ids=None, data=None):
-        """Inherit Method : Get the report. #24894"""
+    def _get_background_render_context(self, report_ref, res_ids):
+        """Prepare the report context needed by both print and send flows."""
         if not self:
             report = self._get_report(report_ref)
         else:
             report = self
-        # Get the model from the report. #24894
-        Model = self.env[report.model]
-        record_ids = Model.browse(res_ids)
-        company_id = False
-        if record_ids[:1]._name == "res.company":
-            company_id = record_ids[:1]
-        # Fix test cases error. #22107
-        elif hasattr(record_ids[:1], "company_id"):
-            # If in record company is not set then consider current log in
-            # user's company. #22476
-            company_id = record_ids[:1].company_id or self.env.user.company_id
-        else:
-            company_id = self.env.company
+        if isinstance(res_ids, int):
+            res_ids = [res_ids]
+        company_id = self.env.company
+        if res_ids:
+            model = self.env[report.model]
+            record_ids = model.browse(res_ids)
+            if record_ids[:1]._name == "res.company":
+                company_id = record_ids[:1]
+            elif "company_id" in record_ids[:1]._fields:
+                # The send wizard renders invoices through _pre_render_qweb_pdf(),
+                # so we must derive the company here as well.
+                company_id = record_ids[:1].company_id or self.env.user.company_id
+        return {
+            "background_company": company_id,
+            "custom_bg_res_ids": res_ids,
+        }
 
-        # Add custom_bg_res_ids in context. #22260
-        # Added the parameter "report_ref". #24894
-        return super(
-            IrActionsReport,
-            self.with_context(custom_bg_res_ids=res_ids, background_company=company_id),
-        )._render_qweb_pdf(report_ref=report_ref, res_ids=res_ids, data=data)
+    def _pre_render_qweb_pdf(self, report_ref, res_ids=None, data=None):
+        """Ensure the custom background context is present before PDF preparation."""
+        self = self.with_context(
+            **self._get_background_render_context(report_ref, res_ids)
+        )
+        return super()._pre_render_qweb_pdf(
+            report_ref=report_ref,
+            res_ids=res_ids,
+            data=data,
+        )
+
+    def _render_qweb_pdf(self, report_ref, res_ids=None, data=None):
+        """Inherit Method : Get the report. #24894"""
+        self = self.with_context(
+            **self._get_background_render_context(report_ref, res_ids)
+        )
+        return super()._render_qweb_pdf(
+            report_ref=report_ref,
+            res_ids=res_ids,
+            data=data,
+        )
 
     def add_pdf_watermarks(self, custom_background_data, page):
         """
@@ -690,6 +731,9 @@ class IrActionsReport(models.Model):
             try:
                 os.unlink(temporary_file)
             except (OSError, IOError):  # noqa
-                _logger.error("Error when trying to remove file %s" % temporary_file)
+                _logger.error(f"Error when trying to remove file {temporary_file}")
+
+        # Stop Odoo from skipping PDF/A + Factur-X XMP on e-invoices.#T12504
+        pdf_content = _neutralize_pypdf2_binary_comment(pdf_content)
 
         return pdf_content
